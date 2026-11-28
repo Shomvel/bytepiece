@@ -414,6 +414,79 @@ static bool unigram_decode(const DoubleArrayTrie& trie, const uint8_t* text, int
 static PyObject* g_nfc_func = nullptr;
 static PyObject* g_nfc_name = nullptr;
 
+constexpr Py_ssize_t kNfcChunkChars = 4096;
+constexpr Py_ssize_t kNfcMinChars = 64 * 1024;
+
+static PyRef normalize_nfc_whole(PyObject* text) {
+    return PyRef(PyObject_CallFunctionObjArgs(g_nfc_func, g_nfc_name, text, nullptr));
+}
+
+// A conservative YES-only quick check. Every code point in these ranges has
+// NFC_Quick_Check=Yes and combining class zero. Leave the rest to CPython;
+// unicodedata.is_normalized() itself can normalize the whole text on MAYBE.
+static bool nfc_quick_yes(PyObject* text) {
+    const int kind = PyUnicode_KIND(text);
+    if (kind == PyUnicode_1BYTE_KIND) return true;
+    const void* data = PyUnicode_DATA(text);
+    const Py_ssize_t n = PyUnicode_GET_LENGTH(text);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        const Py_UCS4 c = PyUnicode_READ(kind, data, i);
+        if (c <= 0x02ff || (c >= 0x2010 && c <= 0x2027) || (c >= 0x3000 && c <= 0x3029) ||
+            (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) ||
+            (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xff01 && c <= 0xff60)) continue;
+        return false;
+    }
+    return true;
+}
+
+static Py_ssize_t nfc_chunk_end(PyObject* text, Py_ssize_t begin, Py_ssize_t end) {
+    if (end - begin <= kNfcChunkChars) return end;
+    const Py_ssize_t lf = PyUnicode_FindChar(text, '\n', begin + kNfcChunkChars - 1, end, 1);
+    if (lf == -2) return -1;
+    return lf < 0 ? end : lf + 1;
+}
+
+static PyRef normalize_nfc_segmented(PyObject* text) {
+    const Py_ssize_t n = PyUnicode_GET_LENGTH(text);
+    if (nfc_quick_yes(text)) return PyRef(PyUnicode_FromObject(text));
+
+    Py_ssize_t end = nfc_chunk_end(text, 0, n);
+    if (end < 0) return {};
+    if (end == n) return normalize_nfc_whole(text);
+
+    // LF has combining class zero and never participates in canonical
+    // composition, including Hangul. Neither reordering nor composition can
+    // change text across the boundary just after it.
+    PyRef chunks(PyList_New(0));
+    if (!chunks) return {};
+    bool changed = false;
+    for (Py_ssize_t begin = 0;;) {
+        PyRef part(PyUnicode_Substring(text, begin, end));
+        if (!part) return {};
+        PyRef normalized = normalize_nfc_whole(part.p);
+        if (!normalized) return {};
+        if (!changed && normalized.p != part.p) {
+            changed = PyUnicode_Compare(normalized.p, part.p) != 0;
+            if (PyErr_Occurred()) return {};
+        }
+        if (PyList_Append(chunks.p, normalized.p) < 0) return {};
+        if (end == n) break;
+        begin = end;
+        end = nfc_chunk_end(text, begin, n);
+        if (end < 0) return {};
+    }
+    if (!changed) return PyRef(PyUnicode_FromObject(text));
+    PyRef empty(PyUnicode_New(0, 0));
+    if (!empty) return {};
+    return PyRef(PyUnicode_Join(empty.p, chunks.p));
+}
+
+static inline PyRef normalize_nfc(PyObject* text) {
+    if (PyUnicode_GET_LENGTH(text) >= kNfcMinChars && PyUnicode_CheckExact(text))
+        return normalize_nfc_segmented(text);
+    return normalize_nfc_whole(text);
+}
+
 struct Utf8Text {
     const char* data = nullptr;
     size_t len = 0;
@@ -427,7 +500,7 @@ struct Utf8Text {
         }
         if (!PyUnicode_Check(obj)) return fail("text must be str or bytes", PyExc_TypeError);
         if (!PyUnicode_IS_ASCII(obj)) {
-            owner = PyRef(PyObject_CallFunctionObjArgs(g_nfc_func, g_nfc_name, obj, nullptr));
+            owner = normalize_nfc(obj);
             if (!owner) return false;
             obj = owner.p;
         }
