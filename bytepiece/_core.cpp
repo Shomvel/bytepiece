@@ -185,6 +185,13 @@ struct alignas(32) RootEntry {
 };
 static_assert(sizeof(RootEntry) == 32, "RootEntry must be 32 bytes");
 
+struct alignas(16) TrieNode {
+    int32_t base;
+    int32_t check;
+    double score;
+};
+static_assert(sizeof(TrieNode) == 16, "TrieNode must be 16 bytes");
+
 class DoubleArrayTrie {
 public:
     std::vector<int32_t> base_vec, check_vec;
@@ -193,6 +200,7 @@ public:
     const int32_t* check = nullptr;
     const TrieVal* val = nullptr;
     std::unique_ptr<double[]> fwd_score;
+    std::unique_ptr<TrieNode[]> nodes;
     size_t size = 0;
     int32_t max_len = 1;
     double min_score = 0.0;
@@ -218,6 +226,7 @@ public:
         check_vec = {};
         val_vec = {};
         fwd_score.reset();
+        nodes.reset();
         set_view(nullptr, nullptr, nullptr, 0, 1);
     }
 
@@ -234,8 +243,10 @@ public:
         min_score = 0.0;
         if (!size) return;
         fwd_score.reset(new double[size]);
+        nodes.reset(new TrieNode[size]);
         for (size_t i = 0; i < size; ++i) {
             fwd_score[i] = val[i].id >= 0 ? val[i].score : NEG_INF;
+            nodes[i] = {base[i], check[i], fwd_score[i]};
             if (val[i].id >= 0 && val[i].score < min_score) min_score = val[i].score;
         }
         for (size_t b = 0; b < kNumBytes; ++b) {
@@ -363,7 +374,7 @@ static bool unigram_decode(const DoubleArrayTrie& trie, const uint8_t* text, int
     }
     double* __restrict scores = seg.scores.data();
     int32_t* __restrict best_node = seg.best_node.data();
-    const double* __restrict fwd_score = trie.fwd_score.get();
+    const TrieNode* __restrict nodes = trie.nodes.get();
     const int32_t max_len = trie.max_len;
 
     auto scan = [&](int32_t begin, int32_t end, auto limit_of) {
@@ -393,13 +404,14 @@ static bool unigram_decode(const DoubleArrayTrie& trie, const uint8_t* text, int
             const uint8_t* limit = limit_of(s);
             if (!r.has_long || p >= limit) continue;
             uint32_t next = uint32_t(r.base) ^ *p;
-            if ((Checked && next >= trie.size) || trie.check[next] != r.node) continue;
+            if ((Checked && next >= trie.size) || nodes[next].check != r.node) continue;
             int32_t node = int32_t(next);
-            if (fwd_score[node] != NEG_INF) relax(s + 2, node, fwd_score[node]);
+            if (nodes[node].score != NEG_INF) relax(s + 2, node, nodes[node].score);
             for (int32_t e = s + 3; ++p < limit; ++e) {
-                node = trie.step<Checked>(node, *p);
-                if (node < 0) break;
-                if (fwd_score[node] != NEG_INF) relax(e, node, fwd_score[node]);
+                const uint32_t nx = uint32_t(nodes[node].base) ^ *p;
+                if ((Checked && nx >= trie.size) || nodes[nx].check != node) break;
+                node = int32_t(nx);
+                if (nodes[node].score != NEG_INF) relax(e, node, nodes[node].score);
             }
         }
     };
