@@ -142,14 +142,14 @@ static int default_threads() {
 }
 
 template <typename F>
-static void parallel_for(size_t n, int n_threads, F&& fn) {
+static void parallel_for(size_t n, int n_threads, F&& fn, size_t chunk = 0) {
     if (n == 0) return;
     n_threads = std::min<int>(n_threads, std::min<size_t>(n, default_threads()));
     if (n_threads <= 1) {
         for (size_t i = 0; i < n; ++i) fn(i, 0);
         return;
     }
-    size_t chunk = std::max<size_t>(1, n / (size_t(n_threads) * 16));
+    if (chunk == 0) chunk = std::max<size_t>(1, n / (size_t(n_threads) * 16));
     std::atomic<size_t> next{0};
     auto worker = [&](int tid) {
         for (size_t begin; (begin = next.fetch_add(chunk, std::memory_order_relaxed)) < n;) {
@@ -468,6 +468,23 @@ struct EncodeParams {
     const uint8_t* allowed_mask = nullptr;
     const uint8_t* disallowed_mask = nullptr;
 };
+
+static void emit_token(int32_t id, int64_t begin, int64_t end, const EncodeParams& params,
+                       Ids& out, Offsets& offsets) {
+    out.push_back(id);
+    if (params.want_offsets) offsets.emplace_back(begin, end);
+}
+
+static void finish_encode(const EncodeParams& params, Ids& out, Offsets& offsets) {
+    if (params.max_length >= 0) {
+        size_t keep = (params.add_bos ? 1 : 0) + size_t(params.max_length);
+        if (out.size() > keep) {
+            out.resize(keep);
+            if (params.want_offsets) offsets.resize(keep);
+        }
+    }
+    if (params.add_eos) emit_token(kEosId, 0, 0, params, out, offsets);
+}
 
 struct BinHeader {
     char magic[sizeof(kModelMagic) - 1];
@@ -797,17 +814,9 @@ struct TokenizerCore {
         return kOk;
     }
 
-    int encode_text(const char* text, size_t n, const EncodeParams& params, uint64_t seed,
-                    Ids& out, Offsets& offsets, EncodeError* err = nullptr) const {
-        out.clear();
-        offsets.clear();
-        auto emit = [&](int32_t id, int64_t s, int64_t e) {
-            out.push_back(id);
-            if (params.want_offsets) offsets.emplace_back(s, e);
-        };
-        if (params.add_bos) emit(kBosId, 0, 0);
-        SplitMix64 rng(seed);
-        auto segment = [&](size_t s, size_t e) { return segment_range(text + s, e - s, s, params, rng, out, offsets); };
+    template <typename Segment, typename Emit>
+    int visit_text_regions(const char* text, size_t n, const EncodeParams& params,
+                           Segment&& segment, Emit&& emit, EncodeError* err) const {
         bool scan_special = !special_trie.empty() && (!params.split_special || params.disallowed_mask);
 
         size_t pos = 0, seg_start = 0;
@@ -836,7 +845,7 @@ struct TokenizerCore {
                     while (trimmed_end > seg_start && is_space_byte(uint8_t(text[trimmed_end - 1]))) --trimmed_end;
                 }
                 if (trimmed_end > seg_start && segment(seg_start, trimmed_end) != kOk) return kUnsegmentable;
-                emit(st.id, int64_t(pos), int64_t(pos + match_len));
+                emit(st.id, pos, pos + match_len);
                 pos += match_len;
                 if (st.rstrip) {
                     while (pos < n && is_space_byte(static_cast<uint8_t>(text[pos]))) ++pos;
@@ -845,16 +854,20 @@ struct TokenizerCore {
             }
         }
         if (seg_start < n && segment(seg_start, n) != kOk) return kUnsegmentable;
-
-        if (params.max_length >= 0) {
-            size_t keep = (params.add_bos ? 1 : 0) + size_t(params.max_length);
-            if (out.size() > keep) {
-                out.resize(keep);
-                if (params.want_offsets) offsets.resize(keep);
-            }
-        }
-        if (params.add_eos) emit(kEosId, 0, 0);
         return kOk;
+    }
+
+    int encode_text(const char* text, size_t n, const EncodeParams& params, uint64_t seed,
+                    Ids& out, Offsets& offsets, EncodeError* err = nullptr) const {
+        out.clear();
+        offsets.clear();
+        if (params.add_bos) emit_token(kBosId, 0, 0, params, out, offsets);
+        SplitMix64 rng(seed);
+        auto segment = [&](size_t s, size_t e) { return segment_range(text + s, e - s, s, params, rng, out, offsets); };
+        auto emit = [&](int32_t id, size_t s, size_t e) { emit_token(id, s, e, params, out, offsets); };
+        const int rc = visit_text_regions(text, n, params, segment, emit, err);
+        if (rc == kOk) finish_encode(params, out, offsets);
+        return rc;
     }
 
     PyObject* serialize() const {
@@ -1199,6 +1212,121 @@ static PyObject* make_encode_error(const TokenizerCore* core, const EncodeError&
 
 enum EncodeMode { kTokenize = 1, kBatch = 2, kFlat = 4 };
 
+constexpr size_t kSubdocTaskBytes = 64 * 1024;
+constexpr size_t kSubdocMinBytes = 256 * 1024;
+
+struct SubdocPart {
+    size_t begin, end;
+    int32_t special_id = -1;
+};
+
+struct SubdocTask {
+    size_t doc, part;
+    Ids ids;
+    Offsets offsets;
+};
+
+struct SubdocPlan {
+    size_t doc, first, last;
+};
+
+// Called without the GIL, only for deterministic text encoding. Leave errors to
+// the document encoder, which preserves its special-token/segmentation precedence.
+static bool encode_subdocs(const TokenizerCore& core, const std::vector<Utf8Text>& texts,
+                           const EncodeParams& params, int workers, uint64_t batch_seed,
+                           Ids* results, Offsets* offsets) {
+    std::vector<size_t> whole_docs;
+    std::vector<SubdocPlan> plans;
+    std::vector<SubdocPart> parts;
+    std::vector<SubdocTask> tasks;
+    for (size_t doc = 0; doc < texts.size(); ++doc) {
+        const auto& text = texts[doc];
+        if (text.len >= kSubdocMinBytes) {
+            const size_t first_part = parts.size(), first_task = tasks.size();
+            auto add_range = [&](size_t begin, size_t end) {
+                tasks.push_back({doc, parts.size(), {}, {}});
+                parts.push_back({begin, end});
+            };
+            auto segment = [&](size_t begin, size_t end) {
+                while (end - begin > kSubdocTaskBytes) {
+                    const size_t probe = begin + kSubdocTaskBytes - 1;
+                    const auto* nl = static_cast<const char*>(std::memchr(text.data + probe, '\n', end - probe));
+                    if (!nl) break;
+                    size_t cut = size_t(nl - text.data) + 1;
+                    // segment_range consumes the entire run of newlines in one Viterbi block.
+                    while (cut < end && text.data[cut] == '\n') ++cut;
+                    add_range(begin, cut);
+                    begin = cut;
+                }
+                if (begin < end) add_range(begin, end);
+                return kOk;
+            };
+            auto emit = [&](int32_t id, size_t begin, size_t end) { parts.push_back({begin, end, id}); };
+            if (core.visit_text_regions(text.data, text.len, params, segment, emit, nullptr) != kOk) return false;
+            if (tasks.size() - first_task > 1) {
+                plans.push_back({doc, first_part, parts.size()});
+                continue;
+            }
+            tasks.resize(first_task);
+            parts.resize(first_part);
+        }
+        whole_docs.push_back(doc);
+    }
+    if (plans.empty()) return false;
+
+    // Put long document work first so that it is available before the queue drains.
+    // Bundle whole documents to keep the queue's usual grain for short input.
+    const size_t grain = std::max<size_t>(1, whole_docs.size() / (size_t(workers) * 16));
+    const size_t groups = (whole_docs.size() + grain - 1) / grain;
+    std::atomic<bool> failed{false};
+    parallel_for(tasks.size() + groups, workers, [&](size_t job, int) {
+        if (failed.load(std::memory_order_relaxed)) return;
+        if (job < tasks.size()) {
+            auto& task = tasks[job];
+            const auto& part = parts[task.part];
+            SplitMix64 rng;
+            if (core.segment_range(texts[task.doc].data + part.begin, part.end - part.begin, part.begin,
+                                   params, rng, task.ids, task.offsets) != kOk)
+                failed.store(true, std::memory_order_relaxed);
+        } else {
+            const size_t first = (job - tasks.size()) * grain;
+            const size_t last = std::min(whole_docs.size(), first + grain);
+            for (size_t i = first; i < last; ++i) {
+                const size_t doc = whole_docs[i];
+                const auto& text = texts[doc];
+                if (core.encode_text(text.data, text.len, params, TokenizerCore::derive_seed(batch_seed, doc),
+                                     results[doc], offsets[doc]) != kOk) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
+    }, 1);
+    if (failed.load(std::memory_order_relaxed)) return false;
+
+    size_t next_task = 0;
+    for (const auto& plan : plans) {
+        auto& out = results[plan.doc];
+        auto& out_offsets = offsets[plan.doc];
+        out.clear();
+        out_offsets.clear();
+        if (params.add_bos) emit_token(kBosId, 0, 0, params, out, out_offsets);
+        for (size_t i = plan.first; i < plan.last; ++i) {
+            const auto& part = parts[i];
+            if (part.special_id >= 0) {
+                emit_token(part.special_id, part.begin, part.end, params, out, out_offsets);
+            } else {
+                const auto& task = tasks[next_task++];
+                out.insert(out.end(), task.ids.begin(), task.ids.end());
+                if (params.want_offsets)
+                    out_offsets.insert(out_offsets.end(), task.offsets.begin(), task.offsets.end());
+            }
+        }
+        finish_encode(params, out, out_offsets);
+    }
+    return true;
+}
+
 template <int Mode>
 static PyObject* py_encode(PyTokenizer* self, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames) {
     constexpr bool is_tokenize = (Mode & kTokenize) != 0;
@@ -1244,9 +1372,11 @@ static PyObject* py_encode(PyTokenizer* self, PyObject* const* args, Py_ssize_t 
         Offsets* off_ptr = all_offsets.data();
         EncodeError* err_ptr = errors.data();
         size_t total_bytes = 0;
+        size_t max_bytes = 0;
         for (size_t i = 0; i < n; ++i) {
             if (!texts[i].init(PySequence_Fast_GET_ITEM(seq.p, i))) return nullptr;
             total_bytes += texts[i].len;
+            if constexpr (!is_tokenize) max_bytes = std::max(max_bytes, texts[i].len);
         }
         Py_CLEAR(seq.p);
 
@@ -1256,16 +1386,25 @@ static PyObject* py_encode(PyTokenizer* self, PyObject* const* args, Py_ssize_t 
         std::atomic<int> status{kOk};
         {
             AllowThreads gil;
-            parallel_for(n, n_threads, [&](size_t i, int) {
-                if (status.load(std::memory_order_relaxed) != kOk) return;
-                int rc = core->encode_text(texts[i].data, texts[i].len, pa.params,
-                                           TokenizerCore::derive_seed(batch_seed, i), res_ptr[i],
-                                           off_ptr[i], &err_ptr[i]);
-                if (rc != kOk) {
-                    err_ptr[i].status = rc;
-                    status.store(rc, std::memory_order_relaxed);
+            bool encoded = false;
+            if constexpr (!is_tokenize) {
+                if (want_threads > 1 && pa.params.alpha < 0 && max_bytes >= kSubdocMinBytes) {
+                    const int workers = std::min<size_t>(want_threads, total_bytes / 16384 + 1);
+                    encoded = encode_subdocs(*core, texts, pa.params, workers, batch_seed, res_ptr, off_ptr);
                 }
-            });
+            }
+            if (!encoded) {
+                parallel_for(n, n_threads, [&](size_t i, int) {
+                    if (status.load(std::memory_order_relaxed) != kOk) return;
+                    int rc = core->encode_text(texts[i].data, texts[i].len, pa.params,
+                                               TokenizerCore::derive_seed(batch_seed, i), res_ptr[i],
+                                               off_ptr[i], &err_ptr[i]);
+                    if (rc != kOk) {
+                        err_ptr[i].status = rc;
+                        status.store(rc, std::memory_order_relaxed);
+                    }
+                });
+            }
         }
         if (status.load() != kOk) {
             for (size_t i = 0; i < n; ++i) {
